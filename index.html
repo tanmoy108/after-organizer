@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body { background:#232323; color:#ddd; font:12px "Segoe UI",Arial,sans-serif; margin:0; padding:12px; }
+  h1 { font-size:14px; margin:0 0 10px; color:#fff; }
+  label { display:block; margin:6px 0; cursor:pointer; }
+  .hint { margin-left:22px; color:#888; font-size:11px; }
+  button { width:100%; margin-top:12px; padding:10px; background:#2d8ceb; color:#fff; border:0; border-radius:4px; font-weight:bold; cursor:pointer; }
+  button:disabled { background:#555; cursor:wait; }
+  #log { margin-top:10px; white-space:pre-wrap; color:#9fd49f; font-size:11px; max-height:220px; overflow:auto; }
+  .err { color:#ff8080 !important; }
+  #ver { font-size:10px; color:#777; font-weight:normal; margin-left:4px; cursor:pointer; }
+  #upd { margin-top:8px; font-size:11px; color:#f0c674; display:none; }
+  #upd a { color:#8fc7ff; cursor:pointer; text-decoration:underline; }
+</style>
+</head>
+<body>
+  <h1>After Organizer <span id="ver"></span></h1>
+  <label><input type="checkbox" id="cbReduce" checked> 1. Reduce Project (keep SELECTED comp only)</label>
+  <div class="hint">Select your main comp in the Project panel first</div>
+  <label><input type="checkbox" id="cbUnused" checked> 2. Remove unused footage</label>
+  <label><input type="checkbox" id="cbOrg" checked> 3. Organize into folders by type</label>
+  <label><input type="checkbox" id="cbCollect" checked> 4. Collect Files (AE dialog → choose folder name)</label>
+  <button id="run">&#9654; ONE-CLICK RUN</button>
+  <div id="upd"></div>
+  <div id="log">Loading...</div>
+<script>
+  var btn = document.getElementById('run'), log = document.getElementById('log');
+  var lines = [];
+  function say(s, err) { lines.push(s); log.textContent = lines.join('\n'); log.className = err ? 'err' : ''; log.scrollTop = 1e9; }
+
+  // ---------- Node bridge (for auto-update) ----------
+  var NODE = null;
+  try { if (typeof cep_node !== 'undefined') NODE = { fs: cep_node.require('fs'), path: cep_node.require('path'), https: cep_node.require('https') }; } catch (e) { NODE = null; }
+  if (NODE) try { NODE.fs.statSync; } catch (e) { NODE = null; }
+
+  function jsx(code, cb) {
+    var done = false;
+    var t = setTimeout(function () { if (!done) { done = true; cb('TIMEOUT: host script did not answer (check for a hidden dialog)'); } }, 10 * 60 * 1000);
+    try { window.__adobe_cep__.evalScript(code, function (r) { if (done) return; done = true; clearTimeout(t); cb(r); }); }
+    catch (e) { done = true; clearTimeout(t); cb('ERROR: ' + e); }
+  }
+  function isErr(r) { return /^(ERROR|EvalScript error|TIMEOUT)/.test(r || ''); }
+
+  jsx('typeof AO_organize', function (r) {
+    lines = [];
+    if (r === 'function') say('Ready.');
+    else say('host.jsx NOT loaded (' + r + '). Re-run INSTALL.bat and restart After Effects.', true);
+  });
+
+  // ---------- auto-update from GitHub ----------
+  var UPDATE_BASE = 'https://raw.githubusercontent.com/tanmoy108/after-organizer/main/';
+  var LOCAL_VERSION = '0.0.0', EXT_DIR = '';
+  try { EXT_DIR = window.__adobe_cep__.getSystemPath('extension'); } catch (e) {}
+  function readLocalVersion() {
+    try { LOCAL_VERSION = JSON.parse(NODE.fs.readFileSync(NODE.path.join(EXT_DIR, 'version.json'), 'utf8')).version || '0.0.0'; } catch (e) {}
+    document.getElementById('ver').textContent = 'v' + LOCAL_VERSION;
+  }
+  function newer(a, b) {
+    var x = a.split('.').map(Number), y = b.split('.').map(Number);
+    for (var i = 0; i < 3; i++) { if ((x[i] || 0) > (y[i] || 0)) return true; if ((x[i] || 0) < (y[i] || 0)) return false; }
+    return false;
+  }
+  function fetchText(url, cb) {
+    var chunks = '';
+    NODE.https.get(url + '?t=' + Date.now(), { headers: { 'User-Agent': 'AfterOrganizer' } }, function (res) {
+      if (res.statusCode !== 200) { res.resume(); return cb('HTTP ' + res.statusCode); }
+      res.setEncoding('utf8'); res.on('data', function (d) { chunks += d; }); res.on('end', function () { cb(null, chunks); });
+    }).on('error', function (e) { cb(String(e)); });
+  }
+  function applyUpdate(info) {
+    var box = document.getElementById('upd');
+    box.textContent = 'Updating to v' + info.version + '...';
+    var files = info.files || [], got = {}, i = 0;
+    (function next() {
+      if (i >= files.length) {
+        try {
+          for (var f in got) {
+            var full = NODE.path.join(EXT_DIR, f);
+            try { NODE.fs.mkdirSync(NODE.path.dirname(full), { recursive: true }); } catch (e) {}
+            NODE.fs.writeFileSync(full, got[f], 'utf8');
+          }
+          box.textContent = 'Updated to v' + info.version + '. Restart After Effects to use it.';
+        } catch (e) { box.textContent = 'Update failed while writing files: ' + e; }
+        return;
+      }
+      fetchText(UPDATE_BASE + files[i], function (err, txt) {
+        if (err) { box.textContent = 'Update failed (' + files[i] + '): ' + err; return; }
+        got[files[i]] = txt; i++; next();
+      });
+    })();
+  }
+  function checkUpdate(manual) {
+    if (!NODE || !EXT_DIR) return;
+    var box = document.getElementById('upd');
+    fetchText(UPDATE_BASE + 'version.json', function (err, txt) {
+      if (err) { if (manual) { box.style.display = 'block'; box.textContent = 'Update check failed: ' + err; } return; }
+      var info; try { info = JSON.parse(txt); } catch (e) { return; }
+      if (newer(info.version, LOCAL_VERSION)) {
+        box.style.display = 'block';
+        box.innerHTML = 'New version v' + info.version + ' available' + (info.notes ? ' — ' + info.notes : '') + '. <a id="doUpd">Update now</a>';
+        document.getElementById('doUpd').onclick = function () { applyUpdate(info); };
+      } else if (manual) { box.style.display = 'block'; box.textContent = 'Up to date (v' + LOCAL_VERSION + ').'; }
+    });
+  }
+  if (NODE) { readLocalVersion(); setTimeout(function () { checkUpdate(false); }, 1500); }
+  document.getElementById('ver').onclick = function () { checkUpdate(true); };
+  document.getElementById('ver').title = 'Click to check for updates';
+
+  // ---------- run ----------
+  btn.onclick = function () {
+    var reduce  = document.getElementById('cbReduce').checked,
+        unused  = document.getElementById('cbUnused').checked,
+        org     = document.getElementById('cbOrg').checked,
+        collect = document.getElementById('cbCollect').checked;
+
+    function start() {
+      lines = []; btn.disabled = true;
+      var steps = [];
+      if (reduce)  steps.push(['Reducing project...',        'AO_reduce()']);
+      if (unused)  steps.push(['Removing unused footage...', 'AO_removeUnused()']);
+      if (org)     steps.push(['Organizing folders...',      'AO_organize()']);
+      if (collect) steps.push(['Saving + opening Collect Files...', 'AO_collect()']);
+      (function next(i) {
+        if (i >= steps.length) { say('DONE.'); btn.disabled = false; return; }
+        say(steps[i][0]);
+        jsx(steps[i][1], function (r) {
+          say(r, isErr(r));
+          if (isErr(r)) { btn.disabled = false; return; }
+          next(i + 1);
+        });
+      })(0);
+    }
+
+    if (reduce) {
+      jsx('AO_hasSelection()', function (r) {
+        if (r !== '1' && !confirm('No comp is selected in the Project panel.\nReduce Project will be SKIPPED. Continue with the other steps?')) return;
+        start();
+      });
+    } else start();
+  };
+</script>
+</body>
+</html>
